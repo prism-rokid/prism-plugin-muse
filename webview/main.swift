@@ -17,6 +17,7 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
     private var backgroundPresentation: DispatchWorkItem?
     private var presentingCatalog = false
     private var nextCatalogWake: TimeInterval = 0
+    private var runPresentationDeadline: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let config = WKWebViewConfiguration()
@@ -79,9 +80,27 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         window.orderFrontRegardless()
-        let finish = DispatchWorkItem { [weak self] in self?.finishBackgroundPresentation() }
+        scheduleBackgroundClose(after: forCatalog ? 8 : 5)
+    }
+
+    private func keepRunPresented() {
+        guard managed, !window.isVisible || backgroundPresentation != nil else { return }
+        runPresentationDeadline = ProcessInfo.processInfo.systemUptime + 5
+        presentInBackground(forCatalog: false)
+    }
+
+    private func scheduleBackgroundClose(after delay: TimeInterval) {
+        let finish = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let remaining = self.runPresentationDeadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                self.scheduleBackgroundClose(after: remaining)
+            } else {
+                self.finishBackgroundPresentation()
+            }
+        }
         backgroundPresentation = finish
-        DispatchQueue.main.asyncAfter(deadline: .now() + (forCatalog ? 8 : 5), execute: finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: finish)
     }
 
     private func cancelBackgroundPresentation() {
@@ -89,6 +108,7 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
         backgroundPresentation?.cancel()
         backgroundPresentation = nil
         presentingCatalog = false
+        runPresentationDeadline = 0
         window.alphaValue = 1
         window.ignoresMouseEvents = false
     }
@@ -170,7 +190,8 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
             // Read Muse's active directory independently of the visible sidebar page.
             web.callAsyncJavaScript(Self.catalog, arguments: [:], in: nil, in: .page) { result in
                 let response = (try? result.get()) as? [String: Any] ?? [:]
-                if response["catalog_complete"] as? Bool == true, self.presentingCatalog {
+                if response["catalog_complete"] as? Bool == true, self.presentingCatalog,
+                   ProcessInfo.processInfo.systemUptime >= self.runPresentationDeadline {
                     self.finishBackgroundPresentation()
                 }
                 if response["catalog_needs_visibility"] as? Bool == true, self.managed, !self.window.isVisible {
@@ -182,7 +203,7 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
                 }
                 self.answer(response)
             }
-        case "snapshot", "submit":
+        case "snapshot", "runSnapshot", "submit":
             guard web.url?.scheme == "https", web.url?.host == origin.host else {
                 if command.operation == "submit" {
                     answer(["error": "Muse is not showing the selected chat", "not_submitted": true])
@@ -191,14 +212,16 @@ final class MuseWeb: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigation
                 }
                 return
             }
+            if command.operation != "snapshot" { keepRunPresented() }
             web.callAsyncJavaScript(Self.pageOperations, arguments: [
-                "operation": command.operation, "expectedPath": command.path ?? "",
+                "operation": command.operation == "submit" ? "submit" : "snapshot", "expectedPath": command.path ?? "",
                 "prompt": command.text ?? ""
             ], in: nil, in: .defaultClient) { result in
                 switch result {
                 case .success(let object):
                     var response = object as? [String: Any] ?? ["error": "Muse response is missing"]
-                    if response["ready"] as? Bool == true && !self.presentingCatalog {
+                    if response["ready"] as? Bool == true, !self.presentingCatalog,
+                       ProcessInfo.processInfo.systemUptime >= self.runPresentationDeadline {
                         self.finishBackgroundPresentation()
                     }
                     response["window_open"] = self.window.isVisible && self.window.alphaValue > 0
