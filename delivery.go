@@ -30,16 +30,14 @@ func newDeliveryMatch(text string, messages []message) *deliveryMatch {
 	return match
 }
 
-func (m *deliveryMatch) recent() bool {
-	return m != nil && time.Since(m.Started) < 2*time.Minute
-}
+const pendingDeliveryLimit = 2 * time.Minute
 
 func (m *deliveryMatch) accepts(text string) bool {
-	return m.recent() && m.Fingerprint == messageFingerprint(text)
+	return m != nil && time.Since(m.Started) < pendingDeliveryLimit && m.Fingerprint == messageFingerprint(text)
 }
 
-func (m *deliveryMatch) candidate(messages []message) string {
-	if !m.recent() {
+func (m *deliveryMatch) candidate(messages []message, maxAge time.Duration) string {
+	if m == nil || time.Since(m.Started) >= maxAge {
 		return ""
 	}
 	var matched string
@@ -62,10 +60,10 @@ func (a *adapter) confirmDelivery(ctx context.Context, requestID string, d deliv
 	var candidate string
 	var since time.Time
 	for delay(wait, 300*time.Millisecond) == nil {
-		p, err := a.web.request(wait, "snapshot", "", "")
+		p, err := a.web.request(wait, "runSnapshot", "", "")
 		current := ""
 		if err == nil && p.Ready && threadFromPath(p.Path) == d.Thread {
-			current = d.Match.candidate(p.Messages)
+			current = d.Match.candidate(p.Messages, pendingDeliveryLimit)
 		}
 		if current != candidate {
 			candidate, since = current, time.Now()
@@ -122,7 +120,7 @@ func (d delivery) messageIn(messages []message) string {
 			return nativeID
 		}
 	}
-	if candidate := d.Match.candidate(messages); candidate != "" {
+	if candidate := d.Match.candidate(messages, runWaitLimit); candidate != "" {
 		return candidate
 	}
 	return nativeID

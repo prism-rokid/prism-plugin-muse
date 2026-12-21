@@ -146,6 +146,24 @@ func TestStartWithoutHubWaiterAllowsLaterSend(t *testing.T) {
 	}
 }
 
+func TestWaitForRunRecoversLateReplyAfterReconnect(t *testing.T) {
+	a := deliveryFixture(t, "reconnect")
+	d := delivery{Thread: mainThread, Message: "pending", Match: newDeliveryMatch("late reply", nil)}
+	d.Match.Started = time.Now().Add(-4 * time.Minute)
+	a.active, a.activeSince = d, d.Match.Started
+	a.state.Deliveries["request"] = d
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	event, err := a.WaitForRun(ctx, a.nativeSession(mainThread), d.Message)
+	if err != nil || event.Type != "run.completed" || event.Summary != "reconnected" {
+		t.Fatalf("expected a late reply after reconnect: %+v, %v", event, err)
+	}
+	if got := a.state.Deliveries["request"].ResolvedMessage; got != "persisted" {
+		t.Fatalf("expected the persisted message ID, got %q", got)
+	}
+}
+
 func TestCanceledReadKeepsWebViewWorker(t *testing.T) {
 	a := deliveryFixture(t, "slow")
 	worker := a.web.command
@@ -205,6 +223,7 @@ func TestDeliveryWebViewFixture(t *testing.T) {
 	responses := json.NewEncoder(os.Stdout)
 	var messages []message
 	attempts := 0
+	runSnapshots := 0
 	for {
 		var req struct {
 			Operation string `json:"operation"`
@@ -214,6 +233,15 @@ func TestDeliveryWebViewFixture(t *testing.T) {
 			break
 		}
 		result := page{Ready: true, Path: "/", Messages: messages}
+		if mode == "reconnect" && req.Operation == "runSnapshot" {
+			runSnapshots++
+			if runSnapshots >= 4 {
+				result.Messages = []message{
+					{ID: "persisted", Role: "user", Text: "late reply"},
+					{ID: "reply", Role: "assistant", Text: "reconnected"},
+				}
+			}
+		}
 		if mode == "slow" {
 			time.Sleep(40 * time.Millisecond)
 		}

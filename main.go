@@ -478,10 +478,9 @@ func (a *adapter) WaitForRun(ctx context.Context, session sdk.NativeSession, run
 	var previous message
 	var since time.Time
 	var lastRestore time.Time
-	var idleWithoutReply time.Time
 	for delay(wait, 400*time.Millisecond) == nil {
 		a.mu.Lock()
-		p, err := a.web.request(wait, "snapshot", "", "")
+		p, err := a.web.request(wait, "runSnapshot", "", "")
 		replyTo := d.nativeMessage()
 		if err == nil && p.Ready {
 			current := threadFromPath(p.Path)
@@ -498,20 +497,11 @@ func (a *adapter) WaitForRun(ctx context.Context, session sdk.NativeSession, run
 		}
 		if err != nil || !p.Ready || threadFromPath(p.Path) != thread {
 			previous = message{}
-			idleWithoutReply = time.Time{}
 			continue
 		}
+		// Muse can be idle while a queued send reconnects. Only a visible
+		// reply confirms that this run has finished.
 		candidate := replyAfter(p.Messages, replyTo)
-		if !p.Busy && strings.TrimSpace(candidate.Text) == "" {
-			if idleWithoutReply.IsZero() {
-				idleWithoutReply = time.Now()
-			}
-			if time.Since(idleWithoutReply) >= 25*time.Second {
-				return sdk.PluginEvent{}, errors.New("Muse finished without a visible reply")
-			}
-		} else {
-			idleWithoutReply = time.Time{}
-		}
 		if p.Busy || strings.TrimSpace(candidate.Text) == "" {
 			previous = message{}
 			continue
@@ -679,7 +669,11 @@ func (a *adapter) SubscribePlugin(ctx context.Context) (<-chan sdk.PluginEvent, 
 				_, _ = a.refreshCatalog(ctx)
 				nextCatalog = time.Now().Add(3 * time.Second)
 			}
-			p, err := a.web.request(ctx, "snapshot", "", "")
+			operation := "snapshot"
+			if a.active.Thread != "" && a.waiting == 0 {
+				operation = "runSnapshot"
+			}
+			p, err := a.web.request(ctx, operation, "", "")
 			a.reconcileUnwatchedRun(p)
 			thread := threadFromPath(p.Path)
 			title := a.chatTitle(thread)
